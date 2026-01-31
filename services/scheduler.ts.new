@@ -1,0 +1,509 @@
+import { Faculty, Subject, Room, ClassGroup, ScheduleEntry, SubjectType, RoomType } from '../types';
+import { TEACHING_SLOTS, DAYS, INITIAL_FACULTY, INITIAL_SUBJECTS, INITIAL_ROOMS, INITIAL_CLASSES, PRESET_ENTRIES } from '../constants';
+
+// --- Types for CSP Solver ---
+
+interface Move {
+    day: number;
+    startSlot: number;
+    endSlot: number; // Exclusive (start + duration)
+    facultyId: string;
+    roomId: string;
+    score: number; // Heuristic score
+}
+
+interface Task {
+    id: string; // Unique ID
+    subjectId: string;
+    classGroupId: string;
+    duration: number;
+    type: SubjectType;
+    requiredRoomType: RoomType;
+    studentCount: number;
+    // The Domain: List of all valid moves for this task initially
+    initialDomain: Move[]; 
+}
+
+interface SolverContext {
+    classGroupMap: Map<string, string>;
+    deadline: number;
+    baseFacultyLoads: Map<string, number>; // Weekly load from locked entries
+    baseFacultyDailyLoads: Map<string, number[]>; // Daily load from locked entries: facultyId -> [day0, day1...]
+    facultyLimits: Map<string, { maxDay: number; maxWeek: number }>;
+}
+
+// --- Helper Functions ---
+
+const isOverlapping = (moveA: Move, moveB: Move): boolean => {
+    if (moveA.day !== moveB.day) return false;
+    // Check interval overlap: [start, end)
+    return Math.max(moveA.startSlot, moveB.startSlot) < Math.min(moveA.endSlot, moveB.endSlot);
+};
+
+const isConflict = (moveA: Move, moveB: Move, classA: string, classB: string): boolean => {
+    if (!isOverlapping(moveA, moveB)) return false;
+
+    // Hard Constraints
+    if (classA === classB) return true; // Same Class Group
+    if (moveA.facultyId === moveB.facultyId) return true; // Same Faculty
+    if (moveA.roomId === moveB.roomId) return true; // Same Room
+
+    return false;
+};
+
+// --- Heuristic Scoring (Simplified for Static Pre-calculation) ---
+const calculateStaticScore = (
+    day: number,
+    startSlot: number,
+    duration: number,
+    taskType: SubjectType,
+    room: Room,
+    studentCount: number
+): number => {
+    let score = 0;
+
+    // 1. Time Preferences
+    if (taskType === SubjectType.LAB) {
+        if (startSlot >= 3) score += 50; // Afternoon preferred for Labs
+        else score -= 20;
+    } else {
+        // Theory
+        if (startSlot <= 3) score += 40; // Morning preferred for Theory
+    }
+
+    // 2. Room Utilization
+    if (room.capacity > 0) {
+        const utilization = studentCount / room.capacity;
+        score += utilization * 30; 
+    }
+
+    return score;
+};
+
+// --- Dynamic Quality Check (Soft Constraints & Strict Daily Check) ---
+// Returns a penalty score (negative). If too low, we might skip the move.
+const evaluateMoveQuality = (
+    move: Move, 
+    task: Task, 
+    currentAssignments: Map<string, Move>,
+    context: SolverContext
+): number => {
+    let penalty = 0;
+    const { facultyId, classGroupId } = { facultyId: move.facultyId, classGroupId: task.classGroupId };
+
+    // Gather existing moves for context
+    const facultyMoves: Move[] = [];
+    const classMoves: Move[] = [];
+    
+    for (const [tId, m] of currentAssignments.entries()) {
+        if (m.facultyId === facultyId) facultyMoves.push(m);
+        if (tId.startsWith(classGroupId)) classMoves.push(m);
+    }
+
+    // 1. Faculty Daily Load (Strict Check)
+    // Dynamic assignments for this day
+    const dynamicDailyLoad = facultyMoves
+        .filter(m => m.day === move.day)
+        .reduce((acc, m) => acc + (m.endSlot - m.startSlot), 0);
+    
+    // Base locked load for this day
+    const baseDailyLoad = context.baseFacultyDailyLoads.get(facultyId)?.[move.day] || 0;
+    
+    const limits = context.facultyLimits.get(facultyId);
+    
+    // HARD CONSTRAINT: Exceeding Max Hours Per Day
+    if (limits && (baseDailyLoad + dynamicDailyLoad + task.duration > limits.maxDay)) {
+        return -100000; // Severe penalty effectively treating it as invalid
+    }
+
+    // 2. Student Daily Load
+    const dailyClassLoad = classMoves.filter(m => m.day === move.day).reduce((acc, m) => acc + (m.endSlot - m.startSlot), 0);
+    if (dailyClassLoad + task.duration > 7) penalty -= 500;
+
+    // 3. Faculty Gaps & Consecutive
+    // This is expensive to check perfectly every step, so we do a simple proximity check
+    const touching = facultyMoves.some(m => m.day === move.day && (m.endSlot === move.startSlot || move.endSlot === m.startSlot));
+    if (touching) penalty += 50; // Encourages blocks
+    
+    // 4. Student Consolidated Blocks (Penalize Gaps)
+    const dayClassMoves = classMoves.filter(m => m.day === move.day);
+    dayClassMoves.push(move);
+    // Sort by start time to find gaps
+    dayClassMoves.sort((a, b) => a.startSlot - b.startSlot);
+
+    let gapPenalty = 0;
+    for (let i = 0; i < dayClassMoves.length - 1; i++) {
+        const current = dayClassMoves[i];
+        const next = dayClassMoves[i+1];
+        const gap = next.startSlot - current.endSlot;
+        
+        if (gap > 0) {
+            // Base penalty for any gap
+            gapPenalty += 30 * gap;
+            
+            // Extra penalty for single hour gaps (most annoying)
+            if (gap === 1) gapPenalty += 50;
+        }
+    }
+    penalty -= gapPenalty;
+
+    return penalty;
+};
+
+
+// --- CSP Solver with Forward Checking ---
+
+const solveCSP = (
+    unassignedTasks: Task[],
+    domains: Map<string, Move[]>,
+    assignments: Map<string, Move>,
+    context: SolverContext
+): Map<string, Move> | null => {
+
+    // 1. Base Case
+    if (unassignedTasks.length === 0) return assignments;
+    if (Date.now() > context.deadline) return null;
+
+    // 2. Variable Selection (MRV: Minimum Remaining Values)
+    // Pick the task with the fewest valid moves left in its domain
+    let bestTask: Task | null = null;
+    let minMoves = Infinity;
+
+    for (const task of unassignedTasks) {
+        const moveCount = domains.get(task.id)?.length || 0;
+        if (moveCount === 0) return null; // Dead end: Domain wiped out
+        if (moveCount < minMoves) {
+            minMoves = moveCount;
+            bestTask = task;
+        }
+    }
+
+    if (!bestTask) return null; // Should not happen
+
+    const currentTask = bestTask;
+    const remainingTasks = unassignedTasks.filter(t => t.id !== currentTask.id);
+    
+    // 3. Value Ordering
+    // Sort moves by score + dynamic quality + workload balance
+    const moves = domains.get(currentTask.id) || [];
+    
+    // Calculate dynamic weekly loads from current partial assignments
+    const currentSearchLoads = new Map<string, number>();
+    for (const move of assignments.values()) {
+        const dur = move.endSlot - move.startSlot;
+        currentSearchLoads.set(move.facultyId, (currentSearchLoads.get(move.facultyId) || 0) + dur);
+    }
+
+    // Create a copy to sort, prioritizing low workload
+    const sortedMoves = [...moves].sort((a, b) => {
+        const loadA = (context.baseFacultyLoads.get(a.facultyId) || 0) + (currentSearchLoads.get(a.facultyId) || 0);
+        const loadB = (context.baseFacultyLoads.get(b.facultyId) || 0) + (currentSearchLoads.get(b.facultyId) || 0);
+
+        // Heuristic:
+        // Score (higher is better) - (Load * Weight)
+        // Weight = 5 implies 1 hour of load is roughly equivalent to 5 points of static score.
+        // Static scores range ~0-100.
+        const dynamicScoreA = a.score - (loadA * 5);
+        const dynamicScoreB = b.score - (loadB * 5);
+
+        // Descending order + randomness for tie breaking
+        return (dynamicScoreB + Math.random()) - (dynamicScoreA + Math.random());
+    });
+
+    // 4. Try Assignments
+    for (const move of sortedMoves) {
+        
+        // --- STRICT CONSTRAINT: Weekly Load Check ---
+        // Check if assigning this task would exceed maxHoursPerWeek
+        const limits = context.facultyLimits.get(move.facultyId);
+        const currentWeeklyLoad = (context.baseFacultyLoads.get(move.facultyId) || 0) + (currentSearchLoads.get(move.facultyId) || 0);
+        
+        if (limits && currentWeeklyLoad + currentTask.duration > limits.maxWeek) {
+            continue; // Skip: Weekly limit exceeded
+        }
+
+        // --- STRICT CONSTRAINT: Daily Load Check (inside evaluateMoveQuality) ---
+        const quality = evaluateMoveQuality(move, currentTask, assignments, context);
+        if (quality <= -50000) continue; // Skip strictly invalid moves based on daily load or hard constraints
+
+        // Forward Checking (Propagate Constraints)
+        const nextDomains = new Map<string, Move[]>();
+        let possible = true;
+
+        for (const otherTask of remainingTasks) {
+            const currentDomain = domains.get(otherTask.id) || [];
+            const otherClassId = otherTask.classGroupId;
+            
+            // Filter domain
+            const filtered = currentDomain.filter(m => 
+                !isConflict(move, m, currentTask.classGroupId, otherClassId)
+            );
+
+            if (filtered.length === 0) {
+                possible = false;
+                break; // Domain wipeout
+            }
+            nextDomains.set(otherTask.id, filtered);
+        }
+
+        if (possible) {
+            assignments.set(currentTask.id, move);
+            const result = solveCSP(remainingTasks, nextDomains, assignments, context);
+            if (result) return result;
+            assignments.delete(currentTask.id); // Backtrack
+        }
+    }
+
+    return null; // No valid move found for this task
+};
+
+
+// --- Public API ---
+
+export interface SchedulerResult {
+    success: boolean;
+    entries: ScheduleEntry[];
+    unscheduled: { task: string; reason: string }[];
+}
+
+export const generateSchedule = (
+    faculties: Faculty[],
+    subjects: Subject[],
+    rooms: Room[],
+    classGroups: ClassGroup[],
+    existingEntries: ScheduleEntry[]
+): SchedulerResult => {
+
+    const lockedEntries = existingEntries.filter(e => e.isLocked);
+    const lockedSignatures = new Set(lockedEntries.map(e => `${e.day}-${e.slotId}-${e.classGroupId}`));
+
+    // Prepare Base Loads
+    const baseFacultyLoads = new Map<string, number>();
+    const baseFacultyDailyLoads = new Map<string, number[]>();
+
+    faculties.forEach(f => {
+        baseFacultyLoads.set(f.id, 0);
+        baseFacultyDailyLoads.set(f.id, Array(DAYS.length).fill(0));
+    });
+
+    lockedEntries.forEach(e => {
+        const duration = 1; // Assuming locked entries are atomic 1-slot entries usually, but logic holds
+        baseFacultyLoads.set(e.facultyId, (baseFacultyLoads.get(e.facultyId) || 0) + duration);
+        const dailyArr = baseFacultyDailyLoads.get(e.facultyId);
+        if (dailyArr) dailyArr[e.day] += duration;
+    });
+
+    // Prepare Constraints Map
+    const facultyLimits = new Map<string, { maxDay: number; maxWeek: number }>();
+    faculties.forEach(f => {
+        facultyLimits.set(f.id, { maxDay: f.maxHoursPerDay, maxWeek: f.maxHoursPerWeek });
+    });
+
+
+    // 1. Task Generation
+    const tasks: Task[] = [];
+    const classGroupMap = new Map<string, string>(); // taskId -> classGroupId
+
+    classGroups.forEach(cg => {
+        cg.subjectRequirements.forEach(subId => {
+            const subject = subjects.find(s => s.id === subId);
+            if (!subject) return;
+
+            // Reduce credits by locked entries
+            let remainingCredits = subject.credits;
+            const lockedCount = lockedEntries.filter(e => e.classGroupId === cg.id && e.subjectId === subId).length;
+            remainingCredits -= lockedCount;
+
+            let part = 1;
+            while (remainingCredits > 0) {
+                const duration = Math.min(remainingCredits, subject.continuousSessions);
+                const tId = `${cg.id}-${subject.id}-${part++}`;
+                tasks.push({
+                    id: tId,
+                    subjectId: subject.id,
+                    classGroupId: cg.id,
+                    duration: duration,
+                    type: subject.type,
+                    requiredRoomType: subject.type === SubjectType.LAB ? RoomType.LAB : RoomType.CLASSROOM,
+                    studentCount: cg.studentCount,
+                    initialDomain: []
+                });
+                classGroupMap.set(tId, cg.id);
+                remainingCredits -= duration;
+            }
+        });
+    });
+
+    // 2. Initial Domain Generation (Pre-calculation)
+    // This is crucial. We filter out all statically invalid moves upfront.
+    
+    const unscheduled: { task: string; reason: string }[] = [];
+
+    for (const task of tasks) {
+        const group = classGroups.find(c => c.id === task.classGroupId);
+        const subject = subjects.find(s => s.id === task.subjectId);
+        if (!group || !subject) continue;
+
+        const validFaculties = faculties.filter(f => f.subjectsHandled.includes(task.subjectId));
+        const validRooms = rooms.filter(r => r.type === task.requiredRoomType && r.capacity >= task.studentCount);
+
+        if (validFaculties.length === 0) {
+             unscheduled.push({ task: `${group.name}: ${subject.name}`, reason: "No faculty assigned." });
+             continue;
+        }
+        if (validRooms.length === 0) {
+             unscheduled.push({ task: `${group.name}: ${subject.name}`, reason: "No matching room capacity." });
+             continue;
+        }
+
+        const domain: Move[] = [];
+
+        for (let day = 0; day < DAYS.length; day++) {
+            for (let slotId = 0; slotId <= TEACHING_SLOTS.length - task.duration; slotId++) {
+                
+                // Lunch Constraint
+                const indices = Array.from({length: task.duration}, (_, i) => slotId + i);
+                if (indices.includes(3) && indices.includes(4)) continue; // Spans lunch
+
+                // Check Locked Conflicts (Class Busy)
+                const classLocked = indices.some(sId => lockedSignatures.has(`${day}-${sId}-${task.classGroupId}`));
+                if (classLocked) continue;
+
+                // Create Moves for each Faculty/Room combo
+                for (const fac of validFaculties) {
+                    // Faculty Constraint: Unavailable Slots
+                    const isUnavail = indices.some(sId => fac.unavailableSlots.some(u => u.day === day && u.slotId === sId));
+                    if (isUnavail) continue;
+
+                    // Faculty Constraint: Locked Busy
+                    const facLocked = indices.some(sId => lockedEntries.some(e => e.day === day && e.slotId === sId && e.facultyId === fac.id));
+                    if (facLocked) continue;
+                    
+                    // --- INITIAL DOMAIN PRUNING: Strict Max Checks against Locked Data ---
+                    // If the faculty is already maxed out by locked entries, don't even add this as a possibility.
+                    const lockedWeek = baseFacultyLoads.get(fac.id) || 0;
+                    if (lockedWeek + task.duration > fac.maxHoursPerWeek) continue;
+
+                    const lockedDay = baseFacultyDailyLoads.get(fac.id)?.[day] || 0;
+                    if (lockedDay + task.duration > fac.maxHoursPerDay) continue;
+
+                    for (const room of validRooms) {
+                        // Room Constraint: Locked Busy
+                        const roomLocked = indices.some(sId => lockedEntries.some(e => e.day === day && e.slotId === sId && e.roomId === room.id));
+                        if (roomLocked) continue;
+
+                        const score = calculateStaticScore(day, slotId, task.duration, task.type, room, task.studentCount);
+                        domain.push({
+                            day,
+                            startSlot: slotId,
+                            endSlot: slotId + task.duration,
+                            facultyId: fac.id,
+                            roomId: room.id,
+                            score
+                        });
+                    }
+                }
+            }
+        }
+
+        if (domain.length === 0) {
+            unscheduled.push({ task: `${group.name}: ${subject.name}`, reason: "No valid time slots available due to constraints." });
+        }
+        task.initialDomain = domain;
+    }
+
+    if (unscheduled.length > 0) {
+        return { success: false, entries: lockedEntries, unscheduled };
+    }
+
+    // 3. Prepare Solver Context
+    const initialDomains = new Map<string, Move[]>();
+    tasks.forEach(t => initialDomains.set(t.id, t.initialDomain));
+
+    const context: SolverContext = {
+        classGroupMap,
+        deadline: Date.now() + 15000, // 15s timeout
+        baseFacultyLoads,
+        baseFacultyDailyLoads,
+        facultyLimits
+    };
+
+    const assignmentMap = solveCSP(
+        tasks, 
+        initialDomains, 
+        new Map(), 
+        context
+    );
+
+    if (!assignmentMap) {
+         return {
+            success: false,
+            entries: lockedEntries,
+            unscheduled: [{ task: "Global Conflict", reason: "CSP Solver failed to find a valid arrangement. Faculty constraints might be too tight." }]
+        };
+    }
+
+    // 4. Convert Assignments to Entries
+    const newEntries: ScheduleEntry[] = [];
+    for (const task of tasks) {
+        const move = assignmentMap.get(task.id);
+        if (move) {
+            for (let i = 0; i < task.duration; i++) {
+                newEntries.push({
+                    id: `auto-${task.id}-${i}`,
+                    day: move.day,
+                    slotId: move.startSlot + i,
+                    subjectId: task.subjectId,
+                    facultyId: move.facultyId,
+                    roomId: move.roomId,
+                    classGroupId: task.classGroupId,
+                    isLocked: false
+                });
+            }
+        }
+    }
+
+    // 5. Gap Filling (Identical to previous logic)
+    const finalEntries = [...lockedEntries, ...newEntries];
+    const selfStudyId = 'SELF_STUDY';
+    
+    // ... Gap filling logic ...
+     classGroups.forEach(group => {
+        DAYS.forEach((_, day) => {
+            TEACHING_SLOTS.forEach(slot => {
+                const isOccupied = finalEntries.some(e => e.classGroupId === group.id && e.day === day && e.slotId === slot.id);
+                if (!isOccupied) {
+                    // Try to find a supervisor
+                     const freeRoom = rooms.find(r => 
+                        r.type === RoomType.CLASSROOM && 
+                        !finalEntries.some(e => e.roomId === r.id && e.day === day && e.slotId === slot.id)
+                    );
+                    const freeFaculty = faculties.find(f => {
+                         const busy = finalEntries.some(e => e.facultyId === f.id && e.day === day && e.slotId === slot.id);
+                         const unavail = f.unavailableSlots.some(u => u.day === day && u.slotId === slot.id);
+                         return !busy && !unavail;
+                    });
+                    
+                    if (freeRoom) {
+                         finalEntries.push({
+                            id: `fill-${day}-${slot.id}-${group.id}`,
+                            day,
+                            slotId: slot.id,
+                            subjectId: selfStudyId,
+                            facultyId: freeFaculty ? freeFaculty.id : 'TBA',
+                            roomId: freeRoom.id,
+                            classGroupId: group.id,
+                            isLocked: false
+                        });
+                    }
+                }
+            });
+        });
+    });
+
+    return {
+        success: true,
+        entries: finalEntries,
+        unscheduled: []
+    };
+};

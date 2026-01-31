@@ -1,0 +1,5 @@
+{
+  "name": "OptiSchedule: Model-Based Timetable System",
+  "description": "A viva-safe, algorithmic timetable generation system using structured data models, constraint satisfaction, and heuristic optimization.",
+  "requestFramePermissions": []
+}
